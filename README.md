@@ -7,6 +7,7 @@
 | 脚本名称 | 功能简介 | 当前版本 | 安装入口 | 详细说明 |
 | --- | --- | --- | --- | --- |
 | 懂车帝 360° 图片助手 | 原生预设视角切换；当前图片复制；当前图片、四／八方向及完整 36 帧原始 WebP 导出 | 1.2.0 | [一键安装](https://raw.githubusercontent.com/Wutpeach/userscripts/main/scripts/dongchedi-360/dongchedi-360.user.js) | [使用说明](scripts/dongchedi-360/README.md) |
+| 哔哩哔哩视频截图 | 截取干净视频画面，预览、复制及保存 PNG | 1.0.2 | [一键安装](https://raw.githubusercontent.com/Wutpeach/userscripts/main/scripts/bilibili-screenshot/bilibili-screenshot.user.js) | [使用说明](scripts/bilibili-screenshot/README.md) |
 
 ## 安装
 
@@ -36,6 +37,14 @@ scripts/
     package.json
     package-lock.json
     TEST_REPORT.md
+  bilibili-screenshot/
+    bilibili-screenshot.user.js
+    README.md
+    LICENSE
+    ATTRIBUTIONS.md
+    package.json
+    package-lock.json
+    tests/
 ~~~
 
 新增脚本的约定：

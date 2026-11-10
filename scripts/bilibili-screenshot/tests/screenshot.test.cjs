@@ -1,5 +1,5 @@
 'use strict';
-const { test, before, after } = require('node:test');
+const { test, beforeEach, afterEach } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -20,31 +20,40 @@ const markup = `<!doctype html><html><head><meta charset="utf-8"><title>截图�
   <input id="search"><button id="fullscreen">全屏</button></body></html>`;
 let browser;
 
-before(async () => {
+beforeEach(async () => {
   browser = await chromium.launch({
     executablePath: process.env.BILIBILI_SCREENSHOT_BROWSER || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
     headless: true,
   });
 });
-after(async () => { await browser?.close(); });
+afterEach(async () => { await browser?.close(); });
 
-async function fixture(t) {
+async function fixture(t, fps) {
   const context = await browser.newContext({ viewport: { width: 1000, height: 700 }, acceptDownloads: true });
   const page = await context.newPage();
   const errors = []; page.on('pageerror', error => errors.push(error.message));
   t.after(async () => { await context.close(); assert.deepEqual(errors, [], '不应有未处理的页面异常'); });
-  await page.route(origin + '/**', route => route.fulfill({ contentType: 'text/html', body: markup }));
+  await page.route(origin + '/**', route => route.request().url().endsWith('/frames.webm')
+    ? route.fulfill({ contentType: 'video/webm', path: path.join(__dirname, `fixtures/frames-${fps}.webm`) })
+    : route.fulfill({ contentType: 'text/html', body: markup }));
   await page.goto(origin + '/video/BV123/', { waitUntil: 'domcontentloaded' });
-  await page.evaluate(async () => {
-    const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 90;
-    const ctx = canvas.getContext('2d'); ctx.fillStyle = '#10a020'; ctx.fillRect(0, 0, 160, 90);
-    const video = document.querySelector('video'); video.srcObject = canvas.captureStream(10); await video.play();
+  await page.evaluate(async fps => {
+    const video = document.querySelector('video');
+    if (fps) {
+      video.autoplay = false; video.src = URL.createObjectURL(await fetch('/frames.webm').then(response => response.blob()));
+      await new Promise(resolve => video.addEventListener('loadeddata', resolve, { once: true }));
+      window.__playinfo__ = { data: { dash: { video: [{ width: 160, height: 90, frameRate: String(fps) }] } } };
+    } else {
+      const canvas = document.createElement('canvas'); canvas.width = 160; canvas.height = 90;
+      const ctx = canvas.getContext('2d'); ctx.fillStyle = '#10a020'; ctx.fillRect(0, 0, 160, 90);
+      video.srcObject = canvas.captureStream(10); await video.play();
+    }
     document.querySelector('#fullscreen').addEventListener('click', () => document.querySelector('.bpx-player-container').requestFullscreen());
     window.clipboardData = null;
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
       write: async items => { window.clipboardData = await items[0].getType('image/png'); },
     } });
-  });
+  }, fps);
   await page.waitForFunction(() => document.querySelector('video').readyState >= 2);
   await page.addScriptTag({ path: script });
   return page;
@@ -56,10 +65,33 @@ async function take(page) {
   await page.waitForFunction(count => document.querySelectorAll('.bss-item').length === count + 1, count);
 }
 const panel = page => page.locator('#bss-panel');
+const controlGroup = '.bpx-player-control-bottom-right > .bss-controls + .bpx-player-ctrl-quality';
+
+async function seek(page, time) {
+  await page.evaluate(time => new Promise(resolve => {
+    const video = document.querySelector('video'); video.pause();
+    video.addEventListener('seeked', resolve, { once: true }); video.currentTime = time;
+  }), time);
+}
+
+async function frame(page) {
+  return page.evaluate(() => {
+    const video = document.querySelector('video'), canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d'); ctx.drawImage(video, 0, 0);
+    return { time: video.currentTime, paused: video.paused, pixel: Array.from(ctx.getImageData(0, 0, 1, 1).data) };
+  });
+}
+
+async function step(page, name) {
+  await page.getByRole('button', { name, exact: true }).click();
+  await page.waitForFunction(() => !document.querySelector('video').seeking && document.querySelector('video').readyState >= 2);
+  return frame(page);
+}
 
 test('播放器按钮截取原尺寸视频帧，不包含网页弹幕和字幕；可复制和保存', async t => {
   const page = await fixture(t);
-  assert.equal(await page.locator('.bpx-player-control-bottom-right > .bss-trigger + .bpx-player-ctrl-quality').count(), 1);
+  assert.equal(await page.locator(controlGroup).count(), 1);
   await take(page);
   const info = await page.evaluate(async () => {
     const image = document.querySelector('.bss-item img'); const blob = await fetch(image.src).then(r => r.blob());
@@ -131,8 +163,9 @@ test('快捷键不干扰输入框，播放器重绘及全屏后仍能截图', as
   await page.evaluate(() => {
     document.querySelector('.bpx-player-control-bottom-right').innerHTML = '<div class="bpx-player-ctrl-quality">重绘画质</div>';
   });
-  await page.waitForSelector('.bpx-player-control-bottom-right > .bss-trigger + .bpx-player-ctrl-quality');
+  await page.waitForSelector(controlGroup);
   assert.equal(await page.locator('.bss-trigger').count(), 1);
+  assert.deepEqual(await page.locator('.bss-controls button').evaluateAll(buttons => buttons.map(button => button.getAttribute('aria-label'))), ['后退一帧', '截图', '前进一帧']);
   await page.locator('#fullscreen').click();
   await page.waitForFunction(() => document.fullscreenElement?.contains(document.querySelector('#bss-panel')));
   await take(page); assert.equal(await page.locator('.bss-item').count(), 2);
@@ -163,10 +196,85 @@ test('画面或剪贴板不可用时明确提示，可重试', async t => {
 
 test('有未保存截图时离开页面会触发浏览器确认，保存后解除提示', async t => {
   const page = await fixture(t); await take(page);
-  const leaving = () => page.evaluate(() => {
-    const event = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented;
-  });
-  assert.equal(await leaving(), true);
+  const dialogWaiting = page.waitForEvent('dialog');
+  const leaving = page.goto(origin + '/video/other/').catch(error => assert.match(error.message, /ERR_ABORTED/));
+  const dialog = await dialogWaiting; assert.equal(dialog.type(), 'beforeunload');
+  await dialog.dismiss(); await leaving; assert.equal(page.url(), origin + '/video/BV123/');
   const waiting = page.waitForEvent('download'); await panel(page).getByRole('button', { name: '保存', exact: true }).click(); await waiting;
-  assert.equal(await leaving(), false);
+  await page.goto(origin + '/video/other/'); assert.equal(page.url(), origin + '/video/other/');
+});
+
+for (const fps of [25, 60]) test(`${fps} fps 视频可前进、后退一帧，画面同步且保持暂停`, async t => {
+  const page = await fixture(t, fps); await seek(page, 0.5 + 0.25 / fps);
+  const start = await frame(page);
+  const next = await step(page, '前进一帧');
+  assert(next.paused); assert(Math.abs(next.time - start.time - 1 / fps) < 0.00001, JSON.stringify({ fps, start, next }));
+  assert.notDeepEqual(next.pixel, start.pixel, '应显示相邻帧的新画面');
+  const previous = await step(page, '后退一帧');
+  assert(previous.paused); assert(Math.abs(previous.time - start.time) < 0.00001, JSON.stringify({ fps, start, next, previous }));
+  assert.deepEqual(previous.pixel, start.pixel, '退回后应恢复原来的视频帧');
+  await seek(page, 0);
+  assert.equal((await step(page, '后退一帧')).time, 0);
+  await seek(page, 1.99);
+  const end = await step(page, '前进一帧');
+  assert(end.time < 2 && end.paused, '末尾保持在最后一帧，不触发播完');
+});
+
+test('无流信息时读取实际帧间隔，倍速播放后逐帧仍按视频时间移动', async t => {
+  const page = await fixture(t, 60);
+  await page.evaluate(async () => {
+    delete window.__playinfo__;
+    const video = document.querySelector('video'); video.playbackRate = 0.5; await video.play();
+    await new Promise(resolve => {
+      let count = 0;
+      // 多采样一些帧，避免浏览器起播时的丢帧使平均帧间隔偏大。
+      const sample = () => { if (++count >= 30) resolve(); else video.requestVideoFrameCallback(sample); };
+      video.requestVideoFrameCallback(sample);
+    });
+    video.pause();
+  });
+  await seek(page, 0.5 + 0.25 / 60);
+  const start = await frame(page);
+  const next = await step(page, '前进一帧');
+  assert(next.paused); assert(Math.abs(next.time - start.time - 1 / 60) < 0.001, JSON.stringify({ start, next }));
+  assert.notDeepEqual(next.pixel, start.pixel);
+});
+
+test('分数帧率、未知帧率回退及连续点击可用，加载前有提示', async t => {
+  const page = await fixture(t, 60); await seek(page, 0.5);
+  await page.evaluate(() => { window.__playinfo__.data.dash.video[0].frameRate = '60000/1001'; });
+  const next = await step(page, '前进一帧');
+  assert(Math.abs(next.time - 0.5 - 1001 / 60000) < 0.000002);
+  await page.evaluate(() => { window.__playinfo__.data.dash.video[0].frameRate = '0/0'; });
+  const fallback = await step(page, '前进一帧');
+  assert(Math.abs(fallback.time - next.time - 1 / 30) < 0.000002);
+  await page.evaluate(() => { for (let i = 0; i < 3; i++) document.querySelector('.bss-next').click(); });
+  await page.waitForFunction(() => !document.querySelector('video').seeking);
+  assert(Math.abs((await frame(page)).time - fallback.time - 3 / 30) < 0.000002);
+  await page.evaluate(() => { document.querySelector('video').remove(); });
+  await page.getByRole('button', { name: '前进一帧', exact: true }).click();
+  assert.match(await page.locator('.bss-notice').textContent(), /尚未加载.*重试/);
+});
+
+test('逐帧跳转后立即截图会等待新画面，鼠标事件不触发播放器播放或全屏', async t => {
+  const page = await fixture(t, 60); await seek(page, 0.5 + 0.25 / 60);
+  const start = await frame(page);
+  await page.evaluate(() => {
+    window.playerClicks = 0; window.playerDoubleClicks = 0;
+    const player = document.querySelector('.bpx-player-container');
+    player.addEventListener('click', () => playerClicks++);
+    player.addEventListener('dblclick', () => playerDoubleClicks++);
+    document.querySelector('.bss-next').click(); document.querySelector('.bss-trigger').click();
+    document.querySelector('.bss-next').dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+  });
+  await page.waitForSelector('.bss-item img');
+  const current = await frame(page);
+  assert.notDeepEqual(current.pixel, start.pixel);
+  const result = await page.evaluate(async () => {
+    const image = await createImageBitmap(await fetch(document.querySelector('.bss-item img').src).then(r => r.blob()));
+    const canvas = document.createElement('canvas'); canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext('2d'); ctx.drawImage(image, 0, 0);
+    return { pixel: Array.from(ctx.getImageData(0, 0, 1, 1).data), clicks: playerClicks, doubleClicks: playerDoubleClicks };
+  });
+  assert.deepEqual(result.pixel, current.pixel); assert.equal(result.clicks, 0); assert.equal(result.doubleClicks, 0);
 });

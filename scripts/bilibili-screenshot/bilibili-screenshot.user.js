@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         哔哩哔哩视频截图
 // @namespace    https://github.com/Wutpeach/userscripts
-// @version      1.0.2
-// @description  截取 B 站当前视频画面，预览、复制或保存原尺寸 PNG。
+// @version      1.1.2
+// @description  B 站视频逐帧前进、后退，截取当前画面并预览、复制或保存原尺寸 PNG。
 // @match        https://www.bilibili.com/video/*
 // @match        https://www.bilibili.com/bangumi/play/*
 // @match        https://www.bilibili.com/cheese/*
@@ -43,7 +43,7 @@
  * SOFTWARE.
  */
 /*
- * Camera icon adapted from Lucide 0.468.0, ISC License.
+ * Camera and play icons adapted from Lucide 0.468.0, ISC License.
  * Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT). All other copyright (c) for Lucide are held by Lucide Contributors 2022.
  *
  * Permission to use, copy, modify, and/or distribute this software for any
@@ -64,12 +64,18 @@
 
   const style = document.createElement('style');
   style.textContent = `
-    .bss-trigger { display:inline-flex; align-items:center; justify-content:center; width:36px; height:22px; padding:0; border:0; color:rgba(255,255,255,.8); background:none; cursor:pointer; }
-    .bss-trigger svg { width:22px; height:22px; fill:currentColor; }
-    .bpx-player-container:is([data-screen=web],[data-screen=full]) .bss-trigger { width:54px; height:32px; }
-    .bpx-player-container:is([data-screen=web],[data-screen=full]) .bss-trigger svg { width:28px; height:28px; }
-    .bss-trigger:hover { color:#00aeec; }
-    .bss-trigger:focus-visible, #bss-panel button:focus-visible { outline:2px solid #00aeec; outline-offset:2px; }
+    .bss-controls { display:inline-flex; align-items:center; align-self:flex-start; flex-shrink:0; margin-right:10px; border-radius:999px; background:rgba(255,255,255,.12); box-shadow:inset 0 0 0 1px rgba(255,255,255,.1); }
+    .bss-control { display:inline-flex; align-items:center; justify-content:center; width:30px; height:22px; padding:0; border:0; color:rgba(255,255,255,.8); background:none; cursor:pointer; }
+    .bss-control svg { width:22px; height:22px; fill:currentColor; }
+    .bss-step { width:24px; }
+    .bss-step svg { width:20px; height:20px; }
+    .bpx-player-container:is([data-screen=web],[data-screen=full]) .bss-controls { margin-right:14px; }
+    .bpx-player-container:is([data-screen=web],[data-screen=full]) .bss-control { width:44px; height:32px; }
+    .bpx-player-container:is([data-screen=web],[data-screen=full]) .bss-step { width:34px; }
+    .bpx-player-container:is([data-screen=web],[data-screen=full]) .bss-control svg { width:28px; height:28px; }
+    .bpx-player-container:is([data-screen=web],[data-screen=full]) .bss-step svg { width:24px; height:24px; }
+    .bss-control:hover { color:#00aeec; }
+    .bss-control:focus-visible, #bss-panel button:focus-visible { outline:2px solid #00aeec; outline-offset:2px; }
     #bss-panel { position:fixed; z-index:2147483000; top:12px; right:12px; width:min(280px, calc(100vw - 24px)); max-height:calc(100vh - 24px); display:flex; flex-direction:column; gap:8px; color:#fff; font:13px/1.4 system-ui, sans-serif; pointer-events:none; }
     #bss-panel[hidden], #bss-panel [hidden] { display:none !important; }
     #bss-panel .bss-list { display:flex; flex-direction:column; gap:8px; min-height:0; overflow-y:auto; pointer-events:auto; }
@@ -169,8 +175,52 @@
     return (document.title.replace(/_哔哩哔哩_bilibili$/, '').replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, '_').replace(/[. ]+$/g, '').trim().slice(0, 100) || '哔哩哔哩视频');
   }
 
+  const frameStates = new WeakMap();
+  function trackFrames(video) {
+    if (frameStates.has(video)) return;
+    const state = { duration: 0, samples: 0, previous: null };
+    frameStates.set(video, state);
+    const reset = () => { state.previous = null; };
+    video.addEventListener('seeking', reset);
+    video.addEventListener('loadedmetadata', () => { state.duration = 0; state.samples = 0; reset(); });
+    if (!video.requestVideoFrameCallback) return;
+    const sample = (_, frame) => {
+      const previous = state.previous;
+      if (!video.paused && !video.seeking && previous && frame.presentedFrames === previous.presentedFrames + 1) {
+        const delta = frame.mediaTime - previous.mediaTime;
+        if (delta >= 1 / 240 && delta <= 1) {
+          state.samples++; state.duration += (delta - state.duration) / state.samples;
+        }
+      }
+      state.previous = video.paused || video.seeking ? null : frame;
+      video.requestVideoFrameCallback(sample);
+    };
+    video.requestVideoFrameCallback(sample);
+  }
+
+  function frameDuration(video) {
+    const streams = window.__playinfo__?.data?.dash?.video;
+    const stream = Array.isArray(streams) && streams.find(item => item.width === video.videoWidth && item.height === video.videoHeight);
+    const [numerator, denominator = 1] = String(stream?.frameRate ?? stream?.frame_rate ?? '').split('/').map(Number);
+    const fps = numerator / denominator;
+    // shortcut: 无帧回调样本和匹配的流信息时按 30 fps，浏览器提供逐帧 API 后替换。
+    return Number.isFinite(fps) && fps > 0 && fps <= 240 ? 1 / fps : frameStates.get(video)?.duration || 1 / 30;
+  }
+
+  function stepFrame(player, direction) {
+    const video = player?.querySelector('.bpx-player-video-wrap video');
+    if (!video || (video.readyState < 2 && !video.seeking) || !video.videoWidth) { message('逐帧移动失败：视频画面尚未加载，请稍后重试。'); return; }
+    try {
+      video.pause();
+      const duration = frameDuration(video);
+      const end = Number.isFinite(video.duration) ? Math.max(0, video.duration - duration / 2) : Infinity;
+      video.currentTime = Math.max(0, Math.min(end, video.currentTime + direction * duration));
+    } catch (error) { message('逐帧移动失败：' + (error?.message || String(error)) + '，请等待视频加载后重试。'); }
+  }
+
   function capture(player) {
     const video = player?.querySelector('.bpx-player-video-wrap video');
+    if (video?.seeking) { video.addEventListener('seeked', () => capture(player), { once: true }); return; }
     if (!video || video.readyState < 2 || !video.videoWidth || !video.videoHeight) { message('截图失败：视频画面尚未加载，请稍后重试。'); return; }
     const canvas = document.createElement('canvas'); canvas.width = video.videoWidth; canvas.height = video.videoHeight;
     const time = formatTime(video.currentTime); const order = ++sequence;
@@ -245,19 +295,35 @@
     for (const controls of document.querySelectorAll('.bpx-player-control-bottom-right')) {
       const player = controls.closest('.bpx-player-container');
       if (!player) continue;
-      let control = controls.querySelector('.bss-trigger');
-      if (!control) {
-        control = document.createElement('button'); control.type = 'button'; control.className = 'bss-trigger';
-        control.title = '截图（Ctrl + Alt + C）'; control.setAttribute('aria-label', '截图');
-        control.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path fill-rule="evenodd" d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z M12 9a4 4 0 1 0 0 8 4 4 0 1 0 0-8z M12 11a2 2 0 1 1 0 4 2 2 0 1 1 0-4z"/></svg>';
-        control.addEventListener('click', event => { event.stopPropagation(); capture(control.closest('.bpx-player-container')); });
+      const video = player.querySelector('.bpx-player-video-wrap video');
+      if (video) trackFrames(video);
+      let group = controls.querySelector('.bss-controls');
+      if (!group) {
+        group = document.createElement('div'); group.className = 'bss-controls';
+        group.addEventListener('dblclick', event => event.stopPropagation());
+      }
+      const definitions = [
+        ['bss-prev', '后退一帧', '<polygon points="6 3 20 12 6 21 6 3" transform="translate(24 0) scale(-1 1)"/>', () => stepFrame(group.closest('.bpx-player-container'), -1)],
+        ['bss-trigger', '截图', '<path fill-rule="evenodd" d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z M12 9a4 4 0 1 0 0 8 4 4 0 1 0 0-8z M12 11a2 2 0 1 1 0 4 2 2 0 1 1 0-4z"/>', () => capture(group.closest('.bpx-player-container'))],
+        ['bss-next', '前进一帧', '<polygon points="6 3 20 12 6 21 6 3"/>', () => stepFrame(group.closest('.bpx-player-container'), 1)],
+      ];
+      for (const [index, [className, label, icon, action]] of definitions.entries()) {
+        let control = group.querySelector('.' + className);
+        if (!control) {
+          control = document.createElement('button'); control.type = 'button';
+          control.className = 'bss-control ' + className + (className === 'bss-trigger' ? '' : ' bss-step');
+          control.title = label + (className === 'bss-trigger' ? '（Ctrl + Alt + C）' : ''); control.setAttribute('aria-label', label);
+          control.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true">' + icon + '</svg>';
+          control.addEventListener('click', event => { event.stopPropagation(); action(); });
+        }
+        if (group.children[index] !== control) group.insertBefore(control, group.children[index] || null);
       }
       const anchor = controls.querySelector(':scope > .bpx-player-ctrl-quality') || controls.firstElementChild;
-      if (control.parentElement !== controls || (anchor !== control && control.nextElementSibling !== anchor)) controls.insertBefore(control, anchor);
+      if (group.parentElement !== controls || (anchor !== group && group.nextElementSibling !== anchor)) controls.insertBefore(group, anchor);
     }
   }
   const observer = new MutationObserver(records => {
-    const selector = '.bpx-player-ctrl-quality, .bpx-player-control-bottom-right, .bss-trigger';
+    const selector = '.bpx-player-ctrl-quality, .bpx-player-control-bottom-right, .bss-controls, .bss-control, .bpx-player-video-wrap video';
     if (records.some(record => [...record.addedNodes, ...record.removedNodes].some(node => node instanceof Element && (node.matches(selector) || node.querySelector(selector))))) {
       if (refreshFrame == null) refreshFrame = requestAnimationFrame(addButtons);
     }
